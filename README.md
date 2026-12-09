@@ -1,14 +1,14 @@
 # Prowler Cloud Security Audit
 
-Automated cloud security posture management (CSPM) scan of an AWS WorkloadAccount using Prowler v3.11.3. Produced 797 findings across IAM, network, logging, and account configuration — triaged by severity with a remediation roadmap.
+Automated cloud security posture management (CSPM) scan of an AWS account using Prowler v3.11.3. The scan ran 301 checks across all 17 enabled regions and produced 797 results (364 passed, 433 failed). I de-duplicated the failures into 59 distinct issues, grouped them by root cause, and built a prioritized remediation plan.
 
 ---
 
 ## Overview
 
-After building out the AWS environment (VPC, IAM roles, S3 buckets), I ran Prowler against the WorkloadAccount to audit the security posture. The goal was to see what a real CSPM tool flags on a lab AWS account and understand how to prioritize and remediate findings.
+After my IAM cross-account and VPC projects, I ran Prowler against the WorkloadAccount to audit its security posture. The VPC resources had already been torn down to avoid NAT gateway charges, so the scan reflects the account itself: its root user, IAM, account-level settings, region-level security services, and the default VPCs AWS creates in every region.
 
-Prowler checks AWS resources against multiple compliance frameworks simultaneously: CIS AWS Benchmark, NIST 800-53, PCI DSS, HIPAA, and ISO 27001. Every finding maps to one or more of these standards.
+The goal was to learn how a CSPM tool reports findings and, more importantly, how to triage them: separate real risk from noise, find shared root causes, and decide what to fix first.
 
 ---
 
@@ -16,108 +16,127 @@ Prowler checks AWS resources against multiple compliance frameworks simultaneous
 
 | Detail | Value |
 |---|---|
-| Tool | Prowler v3.11.3 |
+| Tool | Prowler v3.11.3 (installed with pip on Windows) |
 | Account scanned | WorkloadAccount (943193395057) |
-| CLI profile | `workload` |
-| Region | us-east-1 |
-| Output formats | HTML + JSON |
-| Total findings | 797 |
-| Passed | 364 |
-| Failed | 433 |
+| Identity used | `terraform.deployer` IAM user via the `workload` CLI profile |
+| Regions | All 17 enabled regions |
+| Checks run | 301 |
+| Results | 797 (364 PASS, 433 FAIL), plus 4 manual-check INFO items |
+| Distinct failing checks | 59 |
 | Resources scanned | 123 |
+| Output formats | HTML (report) and JSON (data) |
 
 ---
 
-## Scan command
+## Setup and scan command
 
-```bash
+Prowler is a Python tool. Installing it on Windows initially failed because some of its file paths exceed Windows' 260-character limit, so I enabled long path support (PowerShell as Administrator) and reinstalled:
+
+```powershell
+New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+pip install prowler --force-reinstall
+prowler --version
+```
+
+```powershell
 prowler aws --profile workload -M html json --output-directory ~/Desktop/prowler-output
 ```
 
-- `--profile workload` uses the WorkloadAccount CLI profile
-- `-M html json` generates both HTML (human-readable report) and JSON (machine-readable for further processing)
-- `--output-directory` sets the output location
+- `--profile workload` authenticates as the WorkloadAccount profile
+- `-M html json` writes an HTML report for review and JSON for processing
+- No region filter, so every enabled region is checked
+
+Before trusting the results, I confirmed the account ID and caller identity Prowler printed at startup.
 
 ---
 
-## Findings summary
+## Results by severity
 
-| Severity | Count | Examples |
+| Severity | FAIL | PASS | What failed |
+|---|---|---|---|
+| Critical | 2 | 1 | WorkloadAccount root user has no MFA (standard and hardware-MFA checks) |
+| High | 37 | 317 | No CloudTrail trail (17 regions), default security groups allow traffic (17 regions), AdministratorAccess attached (user and `OrganizationAccountAccessRole`), S3 account-level Block Public Access not configured |
+| Medium | 353 | 44 | Default VPC settings, GuardDuty/Config/Security Hub/Inspector off, no password policy, no CloudWatch alarms, encryption defaults |
+| Low | 41 | 2 | Access Analyzer and Macie off, no S3 data-event logging, policy attached directly to a user |
+
+Notable passes: the root user has **no access keys** and **had not been used** recently.
+
+---
+
+## Triage: 433 failures, 59 issues
+
+Many checks run once per region, so a single missing setting shows up 17 times. 20 checks failed in all 17 regions, accounting for 340 of the 433 failures. Grouping by root cause:
+
+| Root cause | FAIL rows | Notes |
 |---|---|---|
-| Critical | Multiple | Root account has active access keys, MFA not enabled on all IAM users |
-| High | Multiple | No CloudTrail enabled, no GuardDuty, public S3 buckets, no VPC flow logs on default VPC |
-| Medium | Multiple | Password policy not configured, no AWS Config, missing service-specific logging |
-| Low | Multiple | Tags missing, rotation policies not set |
+| AWS default VPCs in every region | 174 | Default security groups allow traffic, default NACLs allow all ports (including 22 and 3389), default subnets assign public IPs, no flow logs, no private subnets |
+| Detection services not enabled | 102 | GuardDuty, AWS Config, Security Hub, Inspector, Access Analyzer, Macie (per region) |
+| Services not in use / judgment calls | 88 | Athena and Glue encryption settings, Elastic Disaster Recovery, Backup, Incident Manager, premium support |
+| No CloudTrail trail, and the CloudWatch alarms that depend on it | 35 | One fix (an org-wide multi-region trail sent to CloudWatch Logs) unlocks the alarm checks |
+| EBS default encryption off | 17 | Per region |
+| No IAM password policy | 7 | Length, complexity, reuse, expiry |
+| Individual IAM and account issues | 10 | Root MFA, AdministratorAccess on `terraform.deployer` and `OrganizationAccountAccessRole`, S3 Block Public Access, contact details |
+
+I did this grouping by parsing the JSON output, which is what the machine-readable format is for.
 
 ---
 
-## Critical and high findings breakdown
+## Key findings
 
-### IAM
+### Critical: root user without MFA
 
-- Root account usage: root account was used for API calls. Root should never be used for day-to-day operations. Anything the root account does is unauditable by standard IAM logging.
-- IAM users without MFA: any IAM user without MFA is a credential theft away from account compromise.
-- No IAM password policy: default password policy in AWS is permissive. Without a custom policy, users can set weak passwords.
+The WorkloadAccount was created through AWS Organizations, so AWS generated its root user automatically. No password was ever set, but anyone with access to the account's email inbox could use "Forgot password" and take full control with no MFA in the way. The email used plus-addressing on a personal Gmail account, which made that inbox the effective key to the account.
 
-### Logging and visibility
+### High: no CloudTrail trail
 
-- No CloudTrail: without CloudTrail, there's no record of API calls (who created what, when, from where). This is the single most impactful missing control. You cannot do incident response without it.
-- No GuardDuty: GuardDuty analyzes CloudTrail logs, VPC flow logs, and DNS logs for threat indicators. Without it, there's no automated detection of things like credential exfiltration, crypto mining, or unusual API call patterns.
-- VPC flow logs missing on default VPC: the default VPC had no flow logs. Any traffic through it is invisible.
+No trail was logging in any region. AWS keeps 90 days of management events in CloudTrail Event History by default, but without a trail there is no long-term, tamper-evident record in S3, no data events, and nothing for CloudWatch alarms or GuardDuty-style analysis to build on. This is the foundation of incident response.
 
-### S3
+### High: standing administrator access
 
-- Public S3 buckets: at least one S3 bucket was accessible publicly. Public S3 access is a common source of data exposure incidents.
-- No S3 bucket logging: object-level logging off means you can't see who accessed or modified files in the bucket.
+Two identities had the AWS-managed `AdministratorAccess` policy: the `terraform.deployer` IAM user (with a long-lived access key) and the `OrganizationAccountAccessRole` that Organizations creates for the management account. The scan itself ran with admin credentials, even though a scanner only needs read access.
 
-### Account level
+### High: default security groups and S3 Block Public Access
 
-- No AWS Config: AWS Config tracks resource configuration changes over time. Without it, you can't tell when a security group rule was added or a bucket was made public.
-- No billing alerts: no cost anomaly detection configured.
+The default security group in each region's default VPC allowed traffic, and account-level S3 Block Public Access was not configured. No buckets existed at scan time, but the account-level setting is the guardrail that stops any future bucket from being made public.
 
 ---
 
-## Remediation roadmap
+## Remediation plan
 
-Organized by severity: fix Critical first, then High, then Medium.
+Ordered by risk to this account, not only by Prowler's severity label.
 
-### Critical (fix immediately)
+| Priority | Fix | Clears |
+|---|---|---|
+| 1 | Remove member-account root credentials with centralized root access management (or set MFA, ideally hardware, on the root user) | Critical root MFA findings |
+| 2 | Enable an organization-wide, multi-region CloudTrail trail to a dedicated log-archive bucket with log file validation, and send it to CloudWatch Logs | CloudTrail findings and the dependent CloudWatch alarm checks |
+| 3 | Remove standing admin: delete the `terraform.deployer` user, deploy through role assumption, scope or restrict `OrganizationAccountAccessRole` | AdministratorAccess and user-policy findings |
+| 4 | Turn on S3 Block Public Access for the whole account (one command, below) | S3 account-level finding |
+| 5 | Delete the default VPC in every region (or strip the default security group's rules and add flow logs where a default VPC must stay) | About 174 default-VPC findings |
+| 6 | Enable GuardDuty, Security Hub, and AWS Config organization-wide through a delegated administrator account; enable EBS default encryption | About 119 detection and encryption findings |
+| 7 | Document and suppress findings for services that aren't used (Athena, Glue, DRS) with Prowler's allowlist | About 88 judgment-call findings |
 
-| Finding | Fix |
-|---|---|
-| Root account has active access keys | Delete root access keys. Root should only be used via console with MFA for break-glass scenarios. |
-| IAM users without MFA | Enable MFA on all IAM users. Use a policy that denies all actions unless `aws:MultiFactorAuthPresent = true`. |
+```bash
+aws s3control put-public-access-block \
+  --account-id 943193395057 \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+```
 
-### High (fix next)
-
-| Finding | Fix |
-|---|---|
-| No CloudTrail | Enable CloudTrail in all regions, log to S3, enable log file validation, enable CloudWatch integration. |
-| No GuardDuty | Enable GuardDuty. It's low-cost relative to the detection value. Connect to Security Hub for centralized findings. |
-| Public S3 bucket | Enable S3 Block Public Access at the account level. Review existing buckets and remove public ACLs. |
-| No VPC flow logs on default VPC | Enable flow logs on default VPC or delete the default VPC entirely if it's not being used. |
-
-### Medium (fix after high)
-
-| Finding | Fix |
-|---|---|
-| No IAM password policy | Set minimum 14-character passwords, require uppercase, lowercase, numbers, symbols. Require rotation every 90 days. |
-| No AWS Config | Enable AWS Config with a conformance pack (CIS AWS Foundations or NIST 800-53). |
-| Missing service logging | Enable access logging on all S3 buckets, ELB access logs, and CloudFront logs. |
+The final step of any remediation is re-running Prowler to confirm each FAIL turns into a PASS.
 
 ---
 
 ## Compliance mapping
 
-Prowler automatically maps every finding to compliance frameworks:
+Prowler maps every check to multiple frameworks. Findings in this scan mapped to frameworks including:
 
-| Framework | Coverage |
+| Framework | Relevance |
 |---|---|
-| CIS AWS Benchmark v1.5 | IAM, logging, networking, monitoring |
-| NIST 800-53 | AU (audit), AC (access control), SI (system integrity) |
-| PCI DSS v3.2.1 | Requirement 10 (logging), Requirement 7 (access control) |
-| HIPAA | §164.312 (technical safeguards) |
-| ISO 27001 | A.9 (access control), A.12 (operations security) |
+| CIS AWS Foundations Benchmark (1.4, 1.5, 2.0) | Concrete AWS configuration baseline |
+| NIST 800-53 (Rev 4 and 5), NIST 800-171, NIST CSF | Federal and DoD-aligned control catalogs |
+| FedRAMP Low and Moderate | Cloud services used by the US government |
+| AWS Foundational Security Best Practices, Well-Architected Security Pillar | AWS's own guidance |
+| PCI DSS 3.2.1, HIPAA, SOC 2, ISO 27001, GDPR | Industry and privacy standards |
+| MITRE ATT&CK | Maps findings to attacker techniques |
 
 ---
 
@@ -126,98 +145,91 @@ Prowler automatically maps every finding to compliance frameworks:
 ### 1. Prowler running
 ![Prowler running](screenshots/prowler_running.png)
 
-Prowler executing the scan against the WorkloadAccount. The tool iterates through every supported check across IAM, S3, EC2, VPC, CloudTrail, GuardDuty, and more. Each check outputs pass/fail in real time.
-
-For multi-account environments, Prowler supports org-wide scans using the AWS Organizations integration. The single-account workflow shown here is the standard starting point for a point-in-time assessment.
+Prowler starting the scan with the `workload` profile. The header confirms the account (943193395057), the caller identity (`terraform.deployer`), all regions, and 301 checks. Checking this header is how you confirm a scan is auditing the intended account.
 
 ---
 
-### 2. Scan completion output
+### 2. Scan summary
 ![Scan output](screenshots/scan_output.png)
 
-Final scan summary: 797 total findings, 364 passed, 433 failed, 123 resources scanned. The output also shows the paths to the generated HTML and JSON report files.
-
-433 failures on a lab account is expected. The number that matters is the critical and high count. Many of the medium and low findings share a root cause, so fixing one thing (like enabling CloudTrail) reduces the impact of a dozen others.
+The HTML report summary: 797 findings, 364 passed, 433 failed, 123 resources, all regions audited.
 
 ---
 
-### 3. Critical findings — page 1
+### 3. Critical: root hardware MFA
 ![Critical fail 1](screenshots/Critical_fail_1.png)
 
-First set of critical severity findings from the HTML report. Critical findings in Prowler represent direct paths to account compromise or major data exposure, things like root access key usage and missing MFA.
-
-**Fix:** Delete root access keys first. If they exist, they are the highest-priority finding in the entire report. Root credentials bypass all IAM permissions and policies, and there is no legitimate use case for API access via root.
+`iam_root_hardware_mfa_enabled` failed: the root user has no MFA, so it also has no hardware MFA, which the stricter CIS level recommends for root.
 
 ---
 
-### 4. Critical findings — page 2
+### 4. Critical: root MFA
 ![Critical fail 2](screenshots/Critical_fail_2.png)
 
-Additional critical findings. Each entry in the HTML report includes the check name, the resource that failed, the severity, and which compliance frameworks the finding maps to.
-
-**Fix:** Use the compliance framework column to prioritize within the critical tier. Findings mapped to PCI DSS or NIST 800-53 AC controls represent regulatory risk on top of the security risk, so those move to the front of the queue.
+`iam_root_mfa_enabled` failed: the WorkloadAccount root user has no MFA. Fix: remove member-account root credentials centrally, or set MFA on the root user.
 
 ---
 
-### 5. High severity findings — page 1
+### 5. High: S3 account-level Block Public Access
 ![High fail 1](screenshots/high_fail_1.png)
 
-High severity findings starting with logging gaps. Missing CloudTrail is at the top. Without it, every other detective control is blind.
-
-**Fix:** Enable CloudTrail in all regions before addressing anything else in the high tier. Until CloudTrail is running, there is no API call history to investigate. Enable log file integrity validation and ship logs to S3 with object lock to prevent tampering.
+`s3_account_level_public_access_blocks` failed: Block Public Access is not configured for the account. Fix: the `aws s3control put-public-access-block` command above.
 
 ---
 
-### 6. High severity findings — page 2
+### 6. High: AdministratorAccess attached
 ![High fail 2](screenshots/high_fail_2.png)
 
-More high findings: missing GuardDuty, S3 public access, and IAM configuration issues. These represent significant risk but are typically fixable with specific service configurations rather than architectural changes.
-
-**Fix:** Enable GuardDuty before closing the high-severity backlog. It connects to CloudTrail, VPC flow logs, and DNS logs automatically once enabled. For S3 public access, use `aws s3api put-public-access-block --account-id <id> --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true` to block all public access at the account level in one command.
+`iam_aws_attached_policy_no_administrative_privileges` failed: the `AdministratorAccess` policy (`*:*`) is attached in the account. Fix: remove standing admin and grant scoped permissions through roles.
 
 ---
 
-### 7. High severity findings — page 3
+### 7. High: default security group allows traffic
 ![High fail 3](screenshots/high_fail_3.png)
 
-Additional high severity findings across IAM and networking controls.
-
-**Fix:** IAM findings at high severity typically mean access is broader than intended: missing permission boundaries, overly permissive policies, or access keys without rotation. Work through these by pulling the specific policy ARN from each finding and auditing what permissions are actually in use.
+`ec2_securitygroup_default_restrict_traffic` failed in ap-southeast-1, one of 17 identical findings (one per region's default VPC). Fix: delete unused default VPCs, or remove all rules from the default security group.
 
 ---
 
-### 8. Account-level failures
+### 8. Account contact details
 ![Account fail](screenshots/account_fail.png)
 
-Account-level findings covering controls that apply to the AWS account itself rather than specific resources: password policy, root account controls, and support plan configuration.
-
-**Fix:** Set a custom IAM password policy requiring a minimum of 14 characters. The default AWS policy is permissive. For the support plan, a Business tier subscription enables full Trusted Advisor checks, which surfaces additional security findings beyond what Prowler covers.
+`account_maintain_different_contact_details_to_security_billing_and_operations` (medium) failed: no separate security, billing, and operations contacts are set, so AWS security notices may not reach the right person.
 
 ---
 
-### 9. VPC-related failures
+### 9. Default VPC subnet layout
 ![VPC fail](screenshots/vpc_fail.png)
 
-VPC-specific findings: default VPC still exists and has no flow logs, security group rules are overly permissive, and the default security group has inbound rules (it shouldn't). The default VPC is a known risk in AWS accounts that haven't been hardened. It's wide open by default.
-
-**Fix:** The cleanest fix is to delete the default VPC in every region where it's not in use. If deletion isn't possible, remove all inbound rules from the default security group and enable flow logs. Any resource accidentally deployed into the default VPC ends up in a far less controlled environment than a purpose-built VPC.
+`vpc_subnet_separate_private_public` (medium) failed in ca-central-1: the default VPC has only public subnets. This is one of the default-VPC findings repeated in every region.
 
 ---
 
 ## Key takeaways
 
-Running Prowler against a lab account that I built myself was useful precisely because I knew what I had deployed. The findings weren't surprises. They confirmed what I already knew was missing (no CloudTrail, no GuardDuty) and flagged a few things I hadn't thought about (default VPC configuration, S3 logging gaps).
+- **The raw failure count is misleading.** 433 failures came down to 59 distinct checks, and about 40% of the failures came from AWS's default VPCs.
+- **Severity needs context.** Unused-service findings (Athena, Glue) are labeled medium but carry little risk here, while the critical root MFA finding is a direct path to full account takeover.
+- **A few fixes clear most of the list.** Deleting default VPCs, enabling org-wide detection services, and adding a CloudTrail trail account for most of the failures.
+- **The scan matched what I built.** Both admin identities it flagged were ones I created or relied on in my IAM and VPC projects.
 
-In a real engagement, the value is in the triage. 433 failures sounds bad, but most of them are medium and low severity, and many of them share a root cause. Fixing CloudTrail alone would resolve or reduce the impact of dozens of other findings. Understanding how to read a Prowler report and prioritize remediation is more useful than knowing the raw failure count.
+---
+
+## Known gaps and what I'd change in production
+
+- **Scanner permissions:** I scanned with an AdministratorAccess user. A scanner only needs read access; I'd run it through a read-only audit role (SecurityAudit plus ViewOnlyAccess), such as the SecurityAuditRole from my IAM cross-account project.
+- **Prowler version:** pip installed v3.11.3, likely because newer Prowler releases didn't support my Python 3.13 at the time. A real assessment should use the current release, installed in an isolated environment (virtual environment, pipx, or the official container).
+- **Point in time:** this was a single scan with no remediation or re-scan. In production, scans run on a schedule across every account in the organization, findings flow into Security Hub or a SIEM, and each finding becomes a ticket with an owner.
+- **Validation:** fixes should be verified by re-running Prowler and confirming FAIL becomes PASS.
+- **Accepted risk:** findings for unused services should be documented and suppressed in an allowlist instead of being left in every report.
 
 ---
 
 ## Skills demonstrated
 
 - Cloud security posture management (CSPM) with Prowler
-- AWS security assessment (IAM, logging, network, S3, account-level controls)
-- Finding triage by severity and business impact
-- Compliance framework mapping (CIS, NIST 800-53, PCI DSS, HIPAA, ISO 27001)
-- Remediation planning and prioritization
-- AWS CLI profile-based multi-account tooling
-- Understanding of AWS detective controls (CloudTrail, GuardDuty, Config)
+- AWS security assessment across IAM, logging, networking, S3, and account-level controls
+- Finding triage: de-duplication, root-cause grouping, and context-based prioritization
+- Parsing JSON scan output for analysis
+- Remediation planning
+- Compliance framework mapping (CIS, NIST 800-53, FedRAMP, PCI DSS, HIPAA, ISO 27001)
+- AWS CLI profile-based tooling
